@@ -186,6 +186,38 @@ server.register_prompt(draft_prompt, [](const mcp::json& args, const std::string
 server.start(true);  // Blocking mode
 ```
 
+### Host Validation and CORS
+
+The HTTP transports validate the `Host` header (DNS rebinding protection) and
+implement the CORS protocol of the Fetch standard. Defaults depend on the bind
+address:
+
+| Bind address | Allowed `Host` headers | Allowed origins |
+|---|---|---|
+| loopback (`localhost`, `127.0.0.1`, `::1`) | `localhost:<port>`, `127.0.0.1:<port>`, `[::1]:<port>` | `http://localhost:*`, `http://127.0.0.1:*`, `http://[::1]:*` |
+| anything else (e.g. `0.0.0.0`) | any | any (`*`) |
+
+Requests with another `Host` are answered with `421`, requests from a
+disallowed `Origin` with `403`. Requests without `Origin` (non-browser
+clients) are not affected by CORS. Explicit settings replace the defaults:
+
+```cpp
+mcp::server::configuration srv_conf;
+srv_conf.host = "0.0.0.0";
+srv_conf.port = 8888;
+
+// "name:port", "name:*" (any port) or "*" (no check)
+srv_conf.allowed_hosts = std::vector<std::string>{ "mcp.example.com:*" };
+
+// "scheme://host[:port]", "scheme://host:*" (any port), "*" (any origin)
+srv_conf.cors.allowed_origins = std::vector<std::string>{ "https://app.example.com" };
+srv_conf.cors.allowed_headers.push_back("X-Request-Id");  // "*" = any requested header
+srv_conf.cors.allow_credentials = true;                    // not allowed with origin "*"
+srv_conf.cors.max_age_seconds = 600;                       // preflight cache
+```
+
+See `mcp::cors_policy` in `mcp_cors.h` for all options.
+
 ### Creating an HTTP Client
 
 ```cpp

@@ -112,6 +112,27 @@ std::string bearer_token(const httplib::Request& req) {
     return token;
 }
 
+// Unset allowed_hosts: only loopback names on a loopback-bound server, otherwise any.
+std::vector<std::string> resolve_allowed_hosts(const mcp::server::configuration& conf) {
+    if (conf.allowed_hosts) {
+        return *conf.allowed_hosts;
+    }
+    if (mcp::is_loopback_host(conf.host)) {
+        return mcp::host_validator::loopback_hosts(conf.port);
+    }
+    return { "*" };
+}
+
+// Unset allowed_origins: only local web apps on a loopback-bound server, otherwise any.
+mcp::cors_policy resolve_cors_policy(const mcp::server::configuration& conf) {
+    auto policy = conf.cors;
+    if (!policy.allowed_origins) {
+        policy.allowed_origins = mcp::is_loopback_host(conf.host)
+            ? std::vector<std::string>{ "http://localhost:*", "http://127.0.0.1:*", "http://[::1]:*" }
+            : std::vector<std::string>{ "*" };
+    }
+    return policy;
+}
 } // anonymous namespace
 
 namespace mcp {
@@ -129,6 +150,8 @@ server::server(const server::configuration& conf)
     , thread_pool_(conf.threadpool_size)
     , max_sessions_(conf.max_sessions)
     , session_timeout_(conf.session_timeout)
+    , host_validator_(resolve_allowed_hosts(conf))
+    , cors_(resolve_cors_policy(conf))
 {
     #ifdef MCP_SSL
     if (conf.ssl.server_cert_path && conf.ssl.server_private_key_path) {
@@ -238,13 +261,18 @@ bool server::start(bool blocking) {
     
     LOG_INFO("Starting MCP server on ", host_, ":", port_);
     
-    // Setup CORS handling
-    http_server_->Options(".*", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
-        res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-        res.set_header("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version");
-        res.set_header("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version");
-        res.status = 204; // No Content
+    // Host header validation and CORS (Origin validation, preflight, response headers)
+    http_server_->set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
+        if (!host_validator_.is_allowed(req.get_header_value("Host"))) {
+            LOG_WARNING("Rejected request with Host '", req.get_header_value("Host"), "'");
+            res.status = 421;  // Misdirected Request
+            res.set_content("Invalid Host header", "text/plain");
+            return httplib::Server::HandlerResponse::Handled;
+        }
+        return cors_.on_pre_routing(req, res);
+    });
+    http_server_->set_post_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
+        cors_.on_post_routing(req, res);
     });
 
     // Setup JSON-RPC endpoint (SSE transport)
@@ -840,7 +868,6 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
     res.set_header("Content-Type", "text/event-stream");
     res.set_header("Cache-Control", "no-cache");
     res.set_header("Connection", "keep-alive");
-    res.set_header("Access-Control-Allow-Origin", "*");
 
     if (!authorize("sse", req, res)) {
         return;
@@ -986,16 +1013,7 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
 void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res) {
     // Setup response headers
     res.set_header("Content-Type", "application/json");
-    res.set_header("Access-Control-Allow-Origin", "*");
-    res.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
-    res.set_header("Access-Control-Allow-Headers", "Content-Type");
-    
-    // Handle OPTIONS request (CORS pre-flight)
-    if (req.method == "OPTIONS") {
-        res.status = 204; // No Content
-        return;
-    }
-    
+
     if (!authorize("jsonrpc", req, res)) {
         return;
     }
@@ -1122,11 +1140,6 @@ request server::parse_jsonrpc_message(json& j) const {
 }
 
 void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res) {
-    // CORS headers
-    res.set_header("Access-Control-Allow-Origin", "*");
-    res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-    res.set_header("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version");
-    res.set_header("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version");
     res.set_header("MCP-Protocol-Version", MCP_VERSION);
 
     if (!authorize("mcp_post", req, res)) {
@@ -1299,10 +1312,6 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
 }
 
 void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res) {
-    // CORS headers
-    res.set_header("Access-Control-Allow-Origin", "*");
-    res.set_header("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version");
-    res.set_header("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version");
     res.set_header("MCP-Protocol-Version", MCP_VERSION);
 
     if (!authorize("mcp_get", req, res)) {
@@ -1381,9 +1390,6 @@ void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res)
 }
 
 void server::handle_mcp_delete(const httplib::Request& req, httplib::Response& res) {
-    res.set_header("Access-Control-Allow-Origin", "*");
-    res.set_header("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version");
-    res.set_header("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version");
     res.set_header("MCP-Protocol-Version", MCP_VERSION);
 
     if (!authorize("delete", req, res)) {

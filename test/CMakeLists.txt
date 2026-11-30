@@ -27,6 +27,8 @@ include_directories(${GTEST_ROOT}/googlemock/include)
 # Add test source files
 set(TEST_SOURCES
     mcp_test.cpp
+    mcp_cors_test.cpp
+    mcp_host_validator_test.cpp
 )
 
 # Create test executable
