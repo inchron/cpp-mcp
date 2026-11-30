@@ -15,6 +15,8 @@
 #include "mcp_prompt.h"
 #include "mcp_thread_pool.h"
 #include "mcp_logger.h"
+#include "mcp_cors.h"
+#include "mcp_host_validator.h"
 
 // Include the HTTP library
 #include "httplib.h"
@@ -235,6 +237,17 @@ public:
 
         /** Inactive session timeout in seconds (0 = disabled) */
         unsigned int session_timeout{ MCP_SESSION_TIMEOUT };
+
+        /** CORS rules for the HTTP transports (invalid rules throw std::invalid_argument) */
+        cors_policy cors{};
+
+        /**
+         * Allowed Host header values ("name:port", "name:*", "*" = any).
+         * Unset: localhost, 127.0.0.1 and [::1] with the server port when bound
+         * to a loopback host, otherwise no check. Requests with another Host
+         * are answered with 421 (DNS rebinding protection).
+         */
+        std::optional<std::vector<std::string>> allowed_hosts{};
 
         #ifdef MCP_SSL        
         /**
@@ -492,7 +505,11 @@ private:
 
     // Inactive session timeout
     unsigned int session_timeout_ = MCP_SESSION_TIMEOUT;
-    
+
+    // Host header and CORS checks, installed as pre/post routing handlers in start()
+    host_validator host_validator_;
+    cors_handler cors_;
+
     // Thread pool for async method handlers
     thread_pool thread_pool_;
     

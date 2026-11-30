@@ -7,6 +7,10 @@ add_library(${TARGET} SHARED
     ../include/mcp_message.h
     mcp_resource.cpp
     ../include/mcp_resource.h
+    mcp_cors.cpp
+    ../include/mcp_cors.h
+    mcp_host_validator.cpp
+    ../include/mcp_host_validator.h
     mcp_server.cpp
     ../include/mcp_server.h
     mcp_tool.cpp
@@ -37,7 +41,7 @@ endif()
 set_target_properties(${TARGET} PROPERTIES
     VERSION ${PROJECT_VERSION}
     SOVERSION 1
-    PUBLIC_HEADER "../include/mcp_client.h;../include/mcp_message.h;../include/mcp_prompt.h;../include/mcp_resource.h;../include/mcp_server.h;../include/mcp_tool.h;../include/mcp_stdio_client.h;../include/mcp_sse_client.h;../include/mcp_thread_pool.h;../include/mcp_logger.h;../common/base64.hpp;../common/nlohmann-json/nlohmann/json.hpp"
+    PUBLIC_HEADER "../include/mcp_client.h;../include/mcp_cors.h;../include/mcp_host_validator.h;../include/mcp_message.h;../include/mcp_prompt.h;../include/mcp_resource.h;../include/mcp_server.h;../include/mcp_tool.h;../include/mcp_stdio_client.h;../include/mcp_sse_client.h;../include/mcp_thread_pool.h;../include/mcp_logger.h;../common/base64.hpp;../common/nlohmann-json/nlohmann/json.hpp"
 )
 
 # Install rules
