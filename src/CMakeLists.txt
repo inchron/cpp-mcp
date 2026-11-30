@@ -6,6 +6,10 @@ add_library(${TARGET} STATIC
     ../include/mcp_message.h
     mcp_resource.cpp
     ../include/mcp_resource.h
+    mcp_cors.cpp
+    ../include/mcp_cors.h
+    mcp_host_validator.cpp
+    ../include/mcp_host_validator.h
     mcp_server.cpp
     ../include/mcp_server.h
     mcp_tool.cpp
