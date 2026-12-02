@@ -49,7 +49,7 @@ using notification_handler = std::function<void(const json&, const std::string&)
 // header is missing, uses another scheme or is malformed.
 // Returns true to let the request through.
 using auth_handler = std::function<bool(const std::string& endpoint, const std::string& token)>;
-using session_cleanup_handler = std::function<void(const std::string&)>;
+using session_cleanup_handler = std::function<void(const std::string& key, const std::string& session_id)>;
 
 class event_dispatcher {
 public:
@@ -226,7 +226,11 @@ public:
          * request rejected by the auth handler carries it as the
          * resource_metadata parameter of its WWW-Authenticate challenge.
          */
+<<<<<<< HEAD
         std::string resource_metadata_url{ "" };
+=======
+        std::string resource_metadata_url;
+>>>>>>> main
 
         unsigned int threadpool_size{ std::thread::hardware_concurrency() };
 
