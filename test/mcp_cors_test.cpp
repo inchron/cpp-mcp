@@ -353,8 +353,8 @@ TEST(CorsServerTest, LoopbackServerRejectsForeignHostHeader) {
     conf.port = 8085;
     with_server(conf, [&](httplib::Client& client) {
         // DNS rebinding: same-origin GET without Origin, but with the attacker's Host
-        auto rebound = client.Get("/mcp", { { "Host", "evil.example.com:8085" } });
-        auto wrong_port = client.Get("/mcp", { { "Host", "localhost:9999" } });
+        auto rebound = client.Get("/mcp", httplib::Headers{ { "Host", "evil.example.com:8085" } });
+        auto wrong_port = client.Get("/mcp", httplib::Headers{ { "Host", "localhost:9999" } });
         auto local = client.Get("/mcp");
 
         ASSERT_TRUE(rebound && wrong_port && local);
@@ -370,7 +370,7 @@ TEST(CorsServerTest, ExplicitAllowedHostsOverrideLoopbackDefault) {
     conf.port = 8085;
     conf.allowed_hosts = std::vector<std::string>{ "mcp.internal:*" };
     with_server(conf, [&](httplib::Client& client) {
-        auto internal = client.Get("/mcp", { { "Host", "mcp.internal:8085" } });
+        auto internal = client.Get("/mcp", httplib::Headers{ { "Host", "mcp.internal:8085" } });
         auto local = client.Get("/mcp");
 
         ASSERT_TRUE(internal && local);

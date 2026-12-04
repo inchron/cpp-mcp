@@ -25,9 +25,16 @@ struct tool {
     std::string description;
     json parameters_schema;
     json annotations;  // Optional tool annotations (2025-03-26 spec)
+    std::string title;  // Optional human-readable name (2025-06-18 spec)
+    json output_schema;  // Optional JSON Schema of structuredContent (2025-06-18 spec)
+    json meta;  // Optional _meta object (2025-06-18 spec)
 
-    // Convert to JSON for API documentation
-    json to_json() const {
+    /**
+     * @brief Convert to JSON as listed by tools/list
+     * @param protocol_version The protocol version negotiated with the client.
+     *        Fields introduced after this version are omitted.
+     */
+    json to_json(const std::string& protocol_version = MCP_VERSION) const {
         json j = {
             {"name", name},
             {"description", description},
@@ -36,9 +43,68 @@ struct tool {
         if (!annotations.is_null() && !annotations.empty()) {
             j["annotations"] = annotations;
         }
+        if (protocol_version_at_least(protocol_version, MCP_VERSION_2025_06_18)) {
+            if (!title.empty()) {
+                j["title"] = title;
+            }
+            if (!output_schema.is_null() && !output_schema.empty()) {
+                j["outputSchema"] = output_schema;
+            }
+            if (!meta.is_null() && !meta.empty()) {
+                j["_meta"] = meta;
+            }
+        }
         return j;
     }
 };
+
+/**
+ * @brief A resource link, a content item of a tool result (2025-06-18 spec)
+ *
+ * It refers to a resource instead of embedding its contents. For a client that
+ * negotiated 2025-03-26, the server converts it into a text item.
+ */
+struct resource_link {
+    std::string uri;
+    std::string name;
+    std::string description;
+    std::string mime_type;
+
+    json to_json() const {
+        json j = {
+            {"type", "resource_link"},
+            {"uri", uri},
+            {"name", name}
+        };
+        if (!description.empty()) {
+            j["description"] = description;
+        }
+        if (!mime_type.empty()) {
+            j["mimeType"] = mime_type;
+        }
+        return j;
+    }
+};
+
+/**
+ * @brief Create a tool result with structured content (2025-06-18 spec)
+ *
+ * A tool handler may return either an array of content items, or a complete
+ * result object as created here. If @a content is empty, the server adds a text
+ * item with the serialized @a structured_content for clients that do not read
+ * structuredContent. For a client that negotiated 2025-03-26, the server drops
+ * structuredContent.
+ *
+ * @param structured_content JSON object matching the tool's output schema
+ * @param content Optional content items
+ */
+inline json structured_tool_result(const json& structured_content,
+                                   const json& content = json::array()) {
+    return json{
+        {"content", content},
+        {"structuredContent", structured_content}
+    };
+}
 
 /**
  * @class tool_builder
@@ -129,6 +195,27 @@ public:
     tool_builder& with_annotations(const json& annotations);
 
     /**
+     * @brief Set a human-readable title (2025-06-18 spec)
+     * @param title The title, e.g. "New Project" for the tool "project_new"
+     * @return Reference to this builder
+     */
+    tool_builder& with_title(const std::string& title);
+
+    /**
+     * @brief Set the JSON Schema of the tool's structuredContent (2025-06-18 spec)
+     * @param schema JSON Schema of type "object"
+     * @return Reference to this builder
+     */
+    tool_builder& with_output_schema(const json& schema);
+
+    /**
+     * @brief Set the _meta object of the tool (2025-06-18 spec)
+     * @param meta JSON object
+     * @return Reference to this builder
+     */
+    tool_builder& with_meta(const json& meta);
+
+    /**
      * @brief Build the tool
      * @return The constructed tool
      */
@@ -139,6 +226,9 @@ private:
     std::string description_;
     json parameters_;
     json annotations_;
+    std::string title_;
+    json output_schema_;
+    json meta_;
     std::vector<std::string> required_params_;
     
     // Helper to add a parameter of any type

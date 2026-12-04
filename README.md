@@ -1,6 +1,6 @@
 # MCP Protocol Framework
 
-[Model Context Protocol (MCP)](https://spec.modelcontextprotocol.io/specification/2024-11-05/architecture/) is an open protocol that provides a standardized way for AI models and agents to interact with various resources, tools, and services. This framework implements the core functionality of the MCP protocol, conforming to the 2025-03-26 basic protocol specification.
+[Model Context Protocol (MCP)](https://spec.modelcontextprotocol.io/specification/2024-11-05/architecture/) is an open protocol that provides a standardized way for AI models and agents to interact with various resources, tools, and services. This framework implements the core functionality of the MCP protocol, conforming to the 2025-06-18 basic protocol specification. Clients that negotiate 2025-03-26 are served with the behavior of that version.
 
 ## Core Features
 
@@ -218,6 +218,43 @@ srv_conf.cors.max_age_seconds = 600;                       // preflight cache
 
 See `mcp::cors_policy` in `mcp_cors.h` for all options.
 
+### Structured Tool Output and Elicitation (2025-06-18)
+
+A tool can declare a title and an output schema, and return its result as
+`structuredContent`. The server adds a text item with the serialized result
+for clients that do not read it, and drops `structuredContent` for clients
+that negotiated 2025-03-26. Resource links (`mcp::resource_link`) are turned
+into text items for those clients.
+
+```cpp
+mcp::tool add_tool = mcp::tool_builder("add")
+        .with_title("Add Numbers")
+        .with_number_param("a", "First number")
+        .with_number_param("b", "Second number")
+        .with_output_schema({{"type", "object"},
+                             {"properties", {{"sum", {{"type", "number"}}}}}})
+        .build();
+
+server.register_tool(add_tool, [](const mcp::json& params, const std::string&) {
+    return mcp::structured_tool_result(
+        {{"sum", params["a"].get<double>() + params["b"].get<double>()}});
+});
+```
+
+A handler can ask the user for input with `server.elicit()`, if the client
+declared the `elicitation` capability. Within a `tools/call` whose client
+accepts `text/event-stream`, the request is sent on the stream of that POST,
+otherwise on the session's GET stream. Elicitation is not available over stdio.
+
+```cpp
+auto answer = server.elicit(session_id, "Discard unsaved changes?",
+                            {{"type", "object"},
+                             {"properties", {{"discard", {{"type", "boolean"}}}}}});
+if (answer.action == "accept" && answer.content.value("discard", false)) {
+    // ...
+}
+```
+
 ### Creating an HTTP Client
 
 ```cpp
@@ -337,4 +374,3 @@ srv_conf.ssl.server_private_key_path = "./server.key.pem";
 ## License
 
 This framework is provided under the MIT license. For details, please see the LICENSE file.
-

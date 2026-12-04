@@ -3,7 +3,7 @@
  * @brief Core definitions for the Model Context Protocol (MCP) framework
  *
  * This file contains the core structures and definitions for the MCP protocol.
- * Implements the 2025-03-26 protocol specification.
+ * Implements the 2025-06-18 protocol specification, with fallback to 2025-03-26.
  */
 
 #ifndef MCP_MESSAGE_H
@@ -24,8 +24,23 @@ namespace mcp {
 // Use the nlohmann json library
 using json = nlohmann::ordered_json;
 
-// MCP version
-constexpr const char* MCP_VERSION = "2025-03-26";
+// MCP protocol versions. MCP_VERSION is the latest version this library
+// implements; a server also accepts the older versions listed below and falls
+// back to their behavior for sessions that negotiated them.
+constexpr const char* MCP_VERSION_2025_06_18 = "2025-06-18";
+constexpr const char* MCP_VERSION_2025_03_26 = "2025-03-26";
+constexpr const char* MCP_VERSION = MCP_VERSION_2025_06_18;
+
+// Return true if the server supports protocol version @a version.
+inline bool is_supported_protocol_version(const std::string& version) {
+    return version == MCP_VERSION_2025_06_18 || version == MCP_VERSION_2025_03_26;
+}
+
+// Return true if @a version is @a minimum or newer. Protocol versions are ISO
+// dates, so they compare lexicographically.
+inline bool protocol_version_at_least(const std::string& version, const char* minimum) {
+    return version >= minimum;
+}
 
 // Peer JSON limits. These match the official Ruby MCP SDK
 // (MCP::Server::Transports::StreamableHTTPTransport):
