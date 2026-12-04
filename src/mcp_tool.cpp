@@ -103,6 +103,21 @@ tool_builder& tool_builder::with_annotations(const json& annotations) {
     return *this;
 }
 
+tool_builder& tool_builder::with_title(const std::string& title) {
+    title_ = title;
+    return *this;
+}
+
+tool_builder& tool_builder::with_output_schema(const json& schema) {
+    output_schema_ = schema;
+    return *this;
+}
+
+tool_builder& tool_builder::with_meta(const json& meta) {
+    meta_ = meta;
+    return *this;
+}
+
 tool tool_builder::build() const {
     tool t;
     t.name = name_;
@@ -118,6 +133,9 @@ tool tool_builder::build() const {
 
     t.parameters_schema = schema;
     t.annotations = annotations_;
+    t.title = title_;
+    t.output_schema = output_schema_;
+    t.meta = meta_;
 
     return t;
 }

@@ -1726,3 +1726,410 @@ TEST(Authorization, MalformedHeadersYieldEmptyToken) {
         EXPECT_EQ(server.last_call(), std::make_pair(std::string("mcp_post"), std::string()));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Protocol version 2025-06-18 with fallback to 2025-03-26
+// ---------------------------------------------------------------------------
+
+namespace {
+
+const json kElicitSchema = {
+    {"type", "object"},
+    {"properties", {{"name", {{"type", "string"}}}}},
+    {"required", json::array({"name"})}
+};
+
+// Server with tools exercising the 2025-06-18 features.
+class protocol_server {
+public:
+    explicit protocol_server(int port) {
+        server::configuration conf;
+        conf.host = "127.0.0.1";
+        conf.port = port;
+        conf.threadpool_size = 4;
+        server_ = std::make_unique<server>(conf);
+        server_->set_capabilities({{"tools", json::object()}});
+
+        server_->register_tool(
+            tool_builder("plain").with_description("Plain text result").build(),
+            [](const json&, const std::string&) {
+                return json::array({{{"type", "text"}, {"text", "plain"}}});
+            });
+
+        server_->register_tool(
+            tool_builder("structured")
+                .with_description("Structured result")
+                .with_title("Structured Tool")
+                .with_output_schema({{"type", "object"},
+                                     {"properties", {{"answer", {{"type", "number"}}}}}})
+                .with_meta({{"vendor/x", 1}})
+                .build(),
+            [](const json&, const std::string&) {
+                return structured_tool_result({{"answer", 42}});
+            });
+
+        server_->register_tool(
+            tool_builder("link").with_description("Resource link").build(),
+            [](const json&, const std::string&) {
+                return json::array({resource_link{"file:///report.csv", "report", "The report",
+                                                  "text/csv"}.to_json()});
+            });
+
+        server_->register_tool(
+            tool_builder("ask")
+                .with_description("Elicit a name")
+                .with_number_param("timeoutMs", "Timeout", false)
+                .build(),
+            [this](const json& args, const std::string& session_id) {
+                const auto timeout = std::chrono::milliseconds(
+                    args.contains("timeoutMs") ? args["timeoutMs"].get<int>() : 5000);
+                auto answer = server_->elicit(session_id, "Your name?", kElicitSchema, timeout);
+                return structured_tool_result(
+                    {{"action", answer.action}, {"content", answer.content}});
+            });
+
+        started_ = server_->start(false);
+    }
+
+    ~protocol_server() { server_->stop(); }
+
+    bool started() const { return started_; }
+
+private:
+    std::unique_ptr<server> server_;
+    bool started_{false};
+};
+
+// A Streamable HTTP client session for the tests.
+class test_session {
+public:
+    test_session(int port, std::string version, json capabilities = json::object())
+        : port_(port), client_("127.0.0.1", port), version_(std::move(version)) {
+        client_.set_connection_timeout(2, 0);
+        client_.set_read_timeout(10, 0);
+
+        json init = {
+            {"jsonrpc", "2.0"}, {"id", 0}, {"method", "initialize"},
+            {"params", {{"protocolVersion", version_},
+                        {"capabilities", capabilities},
+                        {"clientInfo", {{"name", "t"}, {"version", "1"}}}}}
+        };
+        init_response = client_.Post("/mcp", init.dump(), "application/json");
+        if (!init_response || init_response->status != 200) {
+            return;
+        }
+        session_id = init_response->get_header_value("Mcp-Session-Id");
+        negotiated = json::parse(init_response->body)["result"]["protocolVersion"];
+        post(json{{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}});
+    }
+
+    // POST @a body with the session header and, unless empty, @a version_header.
+    httplib::Result post(const json& body, const std::string& version_header = "",
+                         const std::string& accept = "application/json") {
+        httplib::Headers headers = {{"Mcp-Session-Id", session_id}, {"Accept", accept}};
+        if (!version_header.empty()) {
+            headers.emplace("MCP-Protocol-Version", version_header);
+        }
+        return client_.Post("/mcp", headers, body.dump(), "application/json");
+    }
+
+    json call(const std::string& method, const json& params = json::object()) {
+        auto res = post({{"jsonrpc", "2.0"}, {"id", ++id_}, {"method", method}, {"params", params}},
+                        negotiated);
+        if (!res || res->status != 200) {
+            return json();
+        }
+        return json::parse(res->body);
+    }
+
+    int port_;
+    httplib::Client client_;
+    std::string version_;
+    httplib::Result init_response;
+    std::string session_id;
+    std::string negotiated;
+
+private:
+    int id_{0};
+};
+
+// Extract the JSON payloads of the "data:" lines of an SSE body.
+std::vector<json> sse_messages(const std::string& body) {
+    std::vector<json> messages;
+    std::istringstream in(body);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.rfind("data: ", 0) == 0) {
+            messages.push_back(json::parse(line.substr(6)));
+        }
+    }
+    return messages;
+}
+
+} // namespace
+
+TEST(Protocol20250618, NegotiatesRequestedOrLatestVersion) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+    protocol_server server(port);
+    ASSERT_TRUE(server.started());
+
+    for (const auto& [requested, expected] :
+         std::vector<std::pair<std::string, std::string>>{
+             {"2025-06-18", "2025-06-18"},
+             {"2025-03-26", "2025-03-26"},
+             {"1999-01-01", MCP_VERSION}}) {
+        SCOPED_TRACE(requested);
+        test_session session(port, requested);
+        ASSERT_TRUE(session.init_response);
+        EXPECT_EQ(session.negotiated, expected);
+        EXPECT_EQ(session.init_response->get_header_value("MCP-Protocol-Version"), expected);
+    }
+}
+
+TEST(Protocol20250618, ChecksProtocolVersionHeader) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+    protocol_server server(port);
+    ASSERT_TRUE(server.started());
+
+    test_session session(port, "2025-06-18");
+    const json ping = {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "ping"}};
+
+    auto ok = session.post(ping, "2025-06-18");
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(ok->status, 200);
+    EXPECT_EQ(ok->get_header_value("MCP-Protocol-Version"), "2025-06-18");
+
+    // Backwards compatibility: a missing header is accepted.
+    auto missing = session.post(ping);
+    ASSERT_TRUE(missing);
+    EXPECT_EQ(missing->status, 200);
+
+    for (const char* bad : {"2025-03-26", "garbage"}) {
+        SCOPED_TRACE(bad);
+        auto rejected = session.post(ping, bad);
+        ASSERT_TRUE(rejected);
+        EXPECT_EQ(rejected->status, 400);
+    }
+}
+
+TEST(Protocol20250618, RejectsBatchesButFallbackAcceptsThem) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+    protocol_server server(port);
+    ASSERT_TRUE(server.started());
+
+    const json batch = json::array({
+        {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "ping"}},
+        {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "ping"}}
+    });
+
+    test_session current(port, "2025-06-18");
+    auto rejected = current.post(batch, "2025-06-18");
+    ASSERT_TRUE(rejected);
+    EXPECT_EQ(rejected->status, 400);
+    EXPECT_EQ(json::parse(rejected->body)["error"]["code"], -32600);
+
+    test_session old(port, "2025-03-26");
+    auto accepted = old.post(batch);
+    ASSERT_TRUE(accepted);
+    EXPECT_EQ(accepted->status, 200);
+    const json responses = json::parse(accepted->body);
+    ASSERT_TRUE(responses.is_array());
+    EXPECT_EQ(responses.size(), 2u);
+}
+
+TEST(Protocol20250618, ListsNewToolFieldsOnlyForCurrentVersion) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+    protocol_server server(port);
+    ASSERT_TRUE(server.started());
+
+    auto find_tool = [](const json& response, const std::string& name) {
+        for (const auto& t : response["result"]["tools"]) {
+            if (t["name"] == name) {
+                return t;
+            }
+        }
+        return json();
+    };
+
+    test_session current(port, "2025-06-18");
+    const json listed = find_tool(current.call("tools/list"), "structured");
+    EXPECT_EQ(listed["title"], "Structured Tool");
+    EXPECT_EQ(listed["outputSchema"]["type"], "object");
+    EXPECT_EQ(listed["_meta"]["vendor/x"], 1);
+
+    test_session old(port, "2025-03-26");
+    const json old_listed = find_tool(old.call("tools/list"), "structured");
+    ASSERT_TRUE(old_listed.is_object());
+    EXPECT_FALSE(old_listed.contains("title"));
+    EXPECT_FALSE(old_listed.contains("outputSchema"));
+    EXPECT_FALSE(old_listed.contains("_meta"));
+}
+
+TEST(Protocol20250618, StructuredContentAndResourceLinksWithFallback) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+    protocol_server server(port);
+    ASSERT_TRUE(server.started());
+
+    test_session current(port, "2025-06-18");
+    const json structured = current.call("tools/call", {{"name", "structured"}})["result"];
+    EXPECT_FALSE(structured["isError"].get<bool>());
+    EXPECT_EQ(structured["structuredContent"]["answer"], 42);
+    ASSERT_EQ(structured["content"].size(), 1u);
+    EXPECT_EQ(structured["content"][0]["type"], "text");
+    EXPECT_EQ(json::parse(structured["content"][0]["text"].get<std::string>())["answer"], 42);
+
+    const json link = current.call("tools/call", {{"name", "link"}})["result"];
+    EXPECT_EQ(link["content"][0]["type"], "resource_link");
+    EXPECT_EQ(link["content"][0]["uri"], "file:///report.csv");
+    EXPECT_EQ(link["content"][0]["mimeType"], "text/csv");
+
+    const json plain = current.call("tools/call", {{"name", "plain"}})["result"];
+    EXPECT_EQ(plain["content"][0]["text"], "plain");
+    EXPECT_FALSE(plain.contains("structuredContent"));
+
+    test_session old(port, "2025-03-26");
+    const json old_structured = old.call("tools/call", {{"name", "structured"}})["result"];
+    EXPECT_FALSE(old_structured.contains("structuredContent"));
+    EXPECT_EQ(json::parse(old_structured["content"][0]["text"].get<std::string>())["answer"], 42);
+
+    const json old_link = old.call("tools/call", {{"name", "link"}})["result"];
+    EXPECT_EQ(old_link["content"][0]["type"], "text");
+    EXPECT_NE(old_link["content"][0]["text"].get<std::string>().find("file:///report.csv"),
+              std::string::npos);
+}
+
+TEST(Protocol20250618, ElicitationOnTheStreamOfThePost) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+    protocol_server server(port);
+    ASSERT_TRUE(server.started());
+
+    test_session session(port, "2025-06-18", {{"elicitation", json::object()}});
+    ASSERT_FALSE(session.session_id.empty());
+
+    // Answer the elicitation request from within the stream, with a second
+    // connection, like a client would.
+    httplib::Client responder("127.0.0.1", port);
+    responder.set_read_timeout(5, 0);
+    json elicitation_request;
+    std::string body;
+    httplib::Headers headers = {{"Mcp-Session-Id", session.session_id},
+                                {"Accept", "application/json, text/event-stream"},
+                                {"MCP-Protocol-Version", "2025-06-18"}};
+    const json call = {{"jsonrpc", "2.0"}, {"id", 7}, {"method", "tools/call"},
+                       {"params", {{"name", "ask"}}}};
+    auto res = session.client_.Post(
+        "/mcp", headers, call.dump(), "application/json",
+        [&](const char* data, size_t length) {
+            body.append(data, length);
+            for (const auto& message : sse_messages(body)) {
+                if (message.value("method", "") == "elicitation/create" &&
+                    elicitation_request.is_null()) {
+                    elicitation_request = message;
+                    const json answer = {
+                        {"jsonrpc", "2.0"}, {"id", message["id"]},
+                        {"result", {{"action", "accept"}, {"content", {{"name", "Ada"}}}}}};
+                    auto posted = responder.Post("/mcp", headers, answer.dump(), "application/json");
+                    EXPECT_TRUE(posted);
+                    if (posted) {
+                        EXPECT_EQ(posted->status, 202);
+                    }
+                }
+            }
+            return true;
+        });
+
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->status, 200);
+    EXPECT_NE(res->get_header_value("Content-Type").find("text/event-stream"), std::string::npos);
+
+    ASSERT_TRUE(elicitation_request.is_object());
+    EXPECT_EQ(elicitation_request["params"]["message"], "Your name?");
+    EXPECT_EQ(elicitation_request["params"]["requestedSchema"], kElicitSchema);
+
+    const auto messages = sse_messages(body);
+    ASSERT_EQ(messages.size(), 2u);
+    const json& response = messages.back();
+    EXPECT_EQ(response["id"], 7);
+    EXPECT_FALSE(response["result"]["isError"].get<bool>());
+    EXPECT_EQ(response["result"]["structuredContent"]["action"], "accept");
+    EXPECT_EQ(response["result"]["structuredContent"]["content"]["name"], "Ada");
+}
+
+TEST(Protocol20250618, ElicitationOnTheGetStream) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+    protocol_server server(port);
+    ASSERT_TRUE(server.started());
+
+    test_session session(port, "2025-06-18", {{"elicitation", json::object()}});
+    httplib::Headers headers = {{"Mcp-Session-Id", session.session_id},
+                                {"MCP-Protocol-Version", "2025-06-18"}};
+
+    // The GET stream answers the elicitation with "decline".
+    std::atomic<bool> answered{false};
+    std::thread listener([&] {
+        httplib::Client get_client("127.0.0.1", port);
+        httplib::Client responder("127.0.0.1", port);
+        get_client.set_read_timeout(10, 0);
+        std::string body;
+        get_client.Get("/mcp", headers, [&](const char* data, size_t length) {
+            body.append(data, length);
+            for (const auto& message : sse_messages(body)) {
+                if (message.value("method", "") == "elicitation/create" && !answered) {
+                    const json answer = {{"jsonrpc", "2.0"}, {"id", message["id"]},
+                                         {"result", {{"action", "decline"}}}};
+                    responder.Post("/mcp", headers, answer.dump(), "application/json");
+                    answered = true;
+                }
+            }
+            return !answered;
+        });
+    });
+
+    // Without text/event-stream in Accept, the response is inline JSON and the
+    // request goes over the GET stream.
+    const json result = session.call("tools/call", {{"name", "ask"}})["result"];
+    listener.join();
+
+    EXPECT_TRUE(answered);
+    EXPECT_FALSE(result["isError"].get<bool>());
+    EXPECT_EQ(result["structuredContent"]["action"], "decline");
+    EXPECT_TRUE(result["structuredContent"]["content"].is_null());
+}
+
+TEST(Protocol20250618, ElicitationNeedsVersionCapabilityAndAnswer) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+    protocol_server server(port);
+    ASSERT_TRUE(server.started());
+
+    auto error_text = [](const json& response) {
+        const json& result = response["result"];
+        EXPECT_TRUE(result["isError"].get<bool>());
+        return result["content"][0]["text"].get<std::string>();
+    };
+
+    test_session old(port, "2025-03-26", {{"elicitation", json::object()}});
+    EXPECT_NE(error_text(old.call("tools/call", {{"name", "ask"}})).find("requires protocol version"),
+              std::string::npos);
+
+    test_session no_capability(port, "2025-06-18");
+    EXPECT_NE(error_text(no_capability.call("tools/call", {{"name", "ask"}}))
+                  .find("does not support elicitation"),
+              std::string::npos);
+
+    // Nobody listens on the GET stream: the elicitation times out.
+    test_session silent(port, "2025-06-18", {{"elicitation", json::object()}});
+    EXPECT_NE(error_text(silent.call("tools/call", {{"name", "ask"}, {"arguments", {{"timeoutMs", 200}}}}))
+                  .find("timed out"),
+              std::string::npos);
+}

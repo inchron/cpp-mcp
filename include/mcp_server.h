@@ -4,6 +4,8 @@
  *
  * This file implements the server-side functionality for the Model Context Protocol.
  * Supports both 2025-03-26 Streamable HTTP and 2024-11-05 HTTP+SSE transports.
+ * Implements protocol version 2025-06-18 and falls back to 2025-03-26 for
+ * clients that negotiate it.
  */
 
 #ifndef MCP_SERVER_H
@@ -422,6 +424,49 @@ public:
     std::vector<std::string> get_active_sessions() const;
 
     /**
+     * @brief Get the protocol version negotiated with a session
+     * @param session_id The session ID
+     * @return The version, or an empty string if the session is unknown
+     */
+    std::string get_session_protocol_version(const std::string& session_id) const;
+
+    /**
+     * @brief Result of elicit() (2025-06-18 spec)
+     */
+    struct elicitation_result {
+        /** "accept", "decline" or "cancel" */
+        std::string action;
+        /** The data entered by the user, an object matching the requested
+         *  schema. Only set if action is "accept". */
+        json content;
+    };
+
+    /**
+     * @brief Ask the user of a client for input (2025-06-18 spec)
+     *
+     * Sends an elicitation/create request to the client and waits for the
+     * answer. Call it from a tool or method handler, which then blocks. Within
+     * a tools/call of a client that accepts an SSE response, the request is
+     * sent on the stream of that POST; otherwise on the session's GET stream
+     * (Streamable HTTP) or SSE stream (HTTP+SSE).
+     *
+     * @param session_id The session ID passed to the handler
+     * @param message The message shown to the user
+     * @param requested_schema JSON Schema of type "object" with primitive
+     *        properties, describing the requested input
+     * @param timeout Maximum time to wait for the answer
+     * @return The answer of the client
+     * @throws mcp_exception if the session negotiated 2025-03-26, the client
+     *         did not declare the elicitation capability, the transport has
+     *         no way to send the request (stdio), or on timeout, session
+     *         close or server stop.
+     */
+    elicitation_result elicit(const std::string& session_id,
+                              const std::string& message,
+                              const json& requested_schema,
+                              std::chrono::milliseconds timeout = std::chrono::minutes(10));
+
+    /**
      * @brief Set mount point for server
      * @param mount_point The mount point to set
      * @param dir The directory to serve from the mount point
@@ -515,6 +560,46 @@ private:
     
     // Map to track session initialization status (session_id -> initialized)
     std::map<std::string, bool> session_initialized_;
+
+    // What was negotiated by initialize, per session. Protected by mutex_.
+    struct session_info {
+        std::string protocol_version;
+        json client_capabilities;
+    };
+    std::map<std::string, session_info> session_info_;
+
+    // Requests sent to a client (e.g. elicitation/create) which wait for the
+    // client's response, keyed by the JSON-RPC id.
+    struct pending_request {
+        std::string session_id;
+        std::shared_ptr<std::promise<json>> promise;
+    };
+    std::mutex pending_mutex_;
+    std::map<std::string, pending_request> pending_requests_;
+    std::atomic<unsigned long long> next_request_id_{1};
+
+    // The protocol version of a session; MCP_VERSION_2025_03_26 if unknown.
+    std::string session_protocol_version(const std::string& session_id) const;
+
+    // Check the MCP-Protocol-Version header of a request on an existing
+    // session (2025-06-18 spec). An unsupported version, or one that differs
+    // from the negotiated version, is answered with 400 and returns false. A
+    // missing header is accepted for backwards compatibility.
+    bool check_protocol_version_header(const httplib::Request& req, httplib::Response& res,
+                                       const std::string& session_id) const;
+
+    // Return true if @a message is a JSON-RPC response. If it answers a
+    // pending request of @a session_id, hand it to the waiting handler;
+    // otherwise drop it.
+    bool route_client_response(const json& message, const std::string& session_id);
+
+    // Fail the pending requests of @a session_id, or all if it is empty.
+    void fail_pending_requests(const std::string& session_id, const std::string& reason);
+
+    // Complete the return value of a tool handler to a CallToolResult, and
+    // downgrade it for clients of an older protocol version.
+    static json make_tool_result(json handler_result, const tool& t,
+                                 const std::string& protocol_version);
 
     // Legacy HTTP+SSE transport (2024-11-05)
     void handle_sse(const httplib::Request& req, httplib::Response& res);

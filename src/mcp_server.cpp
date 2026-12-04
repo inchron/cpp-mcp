@@ -3,15 +3,62 @@
  * @brief Implementation of the MCP server
  * 
  * This file implements the server-side functionality for the Model Context Protocol.
- * Follows the 2024-11-05 basic protocol specification.
+ * Implements the 2025-06-18 protocol specification, with fallback to 2025-03-26.
  */
 
 #include "mcp_server.h"
 #include <limits>
 #include <sys/stat.h>
 #include <cctype>
+#include <deque>
 
 namespace {
+// Format a JSON-RPC message as a server-sent event.
+std::string sse_event(const mcp::json& message) {
+    return "event: message\r\ndata: " + message.dump() + "\r\n\r\n";
+}
+
+// The SSE response stream of a single Streamable HTTP POST (2025-06-18 spec).
+// The handler thread pushes requests to the client, e.g. elicitation/create,
+// and finally the response; the HTTP worker writes them to the client.
+struct request_stream {
+    std::string session_id;
+    std::mutex m;
+    std::condition_variable cv;
+    std::deque<std::string> events;
+    bool finished = false;
+
+    void push(std::string event, bool last) {
+        std::lock_guard<std::mutex> lock(m);
+        events.push_back(std::move(event));
+        finished = finished || last;
+        cv.notify_all();
+    }
+
+    enum class pop_result { event, timeout, finished };
+
+    pop_result pop(std::string& event, std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(m);
+        cv.wait_for(lock, timeout, [this] { return !events.empty() || finished; });
+        if (!events.empty()) {
+            event = std::move(events.front());
+            events.pop_front();
+            return pop_result::event;
+        }
+        return finished ? pop_result::finished : pop_result::timeout;
+    }
+};
+
+// The stream of the POST whose request the current thread is processing, see
+// server::elicit().
+thread_local request_stream* tl_request_stream = nullptr;
+
+// Return true if @a message is a JSON-RPC response (not a request or notification).
+bool is_jsonrpc_response(const mcp::json& message) {
+    return message.is_object() && !message.contains("method") && message.contains("id") &&
+           (message.contains("result") || message.contains("error"));
+}
+
 bool file_exists(const std::string& path) {
     struct stat st;
     return ::stat(path.c_str(), &st) == 0;
@@ -404,6 +451,10 @@ void server::stop() {
 
     LOG_INFO("Stopping MCP server on ", host_, ":", port_);
 
+    // Release handlers waiting in elicit() first, so the thread pool and the
+    // HTTP workers streaming their responses can finish.
+    fail_pending_requests("", "Server is stopping");
+
     // Stop accepting before tearing sessions down. In-flight handlers take
     // mutex_ and refuse to publish a session once running_ is false, so the
     // sweep below cannot miss a session created after the maps are cleared.
@@ -444,6 +495,7 @@ void server::stop() {
         }
         session_dispatchers_.clear();
         session_initialized_.clear();
+        session_info_.clear();
 
         threads_to_join.reserve(sse_threads_.size());
         for (auto& [_, thread] : sse_threads_) {
@@ -711,9 +763,10 @@ void server::register_tool(const tool& tool, tool_handler handler) {
     // Register methods for tool listing and calling
     if (method_handlers_.find("tools/list") == method_handlers_.end()) {
         method_handlers_["tools/list"] = [this](const json& params, const std::string& session_id) -> json {
+            const std::string protocol_version = session_protocol_version(session_id);
             json tools_json = json::array();
             for (const auto& [name, tool_pair] : tools_) {
-                tools_json.push_back(tool_pair.first.to_json());
+                tools_json.push_back(tool_pair.first.to_json(protocol_version));
             }
             return json{{"tools", tools_json}};
         };
@@ -741,23 +794,21 @@ void server::register_tool(const tool& tool, tool_handler handler) {
                 }
             }
 
-            json tool_result = {
-                {"isError", false}
-            };
-
+            const std::string protocol_version = session_protocol_version(session_id);
             try {
-                tool_result["content"] = it->second.second(tool_args, session_id);
+                return make_tool_result(it->second.second(tool_args, session_id),
+                                        it->second.first, protocol_version);
             } catch (const std::exception& e) {
-                tool_result["isError"] = true;
-                tool_result["content"] = json::array({
-                    {
-                        {"type", "text"},
-                        {"text", e.what()}
-                    }
-                });
+                return json{
+                    {"isError", true},
+                    {"content", json::array({
+                        {
+                            {"type", "text"},
+                            {"text", e.what()}
+                        }
+                    })}
+                };
             }
-
-            return tool_result;
         };
     }
 }
@@ -1068,7 +1119,14 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
         }
         dispatcher = disp_it->second;
     }
-    
+
+    // A response of the client to a request of the server, e.g. elicitation/create.
+    if (route_client_response(req_json, session_id)) {
+        res.status = 202;
+        res.set_content("Accepted", "text/plain");
+        return;
+    }
+
     // Create request object
     request mcp_req;
     try {
@@ -1140,8 +1198,6 @@ request server::parse_jsonrpc_message(json& j) const {
 }
 
 void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res) {
-    res.set_header("MCP-Protocol-Version", MCP_VERSION);
-
     if (!authorize("mcp_post", req, res)) {
         return;
     }
@@ -1184,25 +1240,56 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
             res.set_content("{\"error\":\"Missing Mcp-Session-Id header\"}", "application/json");
             return;
         }
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (session_dispatchers_.find(session_id) == session_dispatchers_.end()) {
-            // Session expired or invalid — client must re-initialize
-            res.status = 404;
-            res.set_content("{\"error\":\"Session not found\"}", "application/json");
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (session_dispatchers_.find(session_id) == session_dispatchers_.end()) {
+                // Session expired or invalid — client must re-initialize
+                res.status = 404;
+                res.set_content("{\"error\":\"Session not found\"}", "application/json");
+                return;
+            }
+        }
+
+        if (!check_protocol_version_header(req, res, session_id)) {
             return;
         }
     }
 
-    // Handle batched requests. Move each element so params are not copied again
-    // when parse_jsonrpc_message takes them.
+    const std::string protocol_version =
+        is_initialize ? std::string() : session_protocol_version(session_id);
+    if (!is_initialize) {
+        res.set_header("MCP-Protocol-Version", protocol_version);
+    }
+
+    // JSON-RPC batching was removed in 2025-06-18.
+    if (body.is_array() && protocol_version_at_least(protocol_version, MCP_VERSION_2025_06_18)) {
+        res.status = 400;
+        res.set_content(
+            response::create_error(nullptr, error_code::invalid_request,
+                                   "Batching is not supported by protocol version " +
+                                       protocol_version).to_json().dump(),
+            "application/json");
+        return;
+    }
+
+    // Handle batched requests (2025-03-26). Move each element so params are not
+    // copied again when parse_jsonrpc_message takes them. Responses of the
+    // client to requests of the server (e.g. elicitation/create) are handed to
+    // the waiting handler.
     std::vector<json> items;
+    auto add_item = [&](json&& item) {
+        if (!is_initialize && route_client_response(item, session_id)) {
+            return;
+        }
+        items.push_back(std::move(item));
+    };
     if (body.is_array()) {
         items.reserve(body.size());
         for (auto& item : body) {
-            items.push_back(std::move(item));
+            add_item(std::move(item));
         }
     } else {
-        items.push_back(std::move(body));
+        add_item(std::move(body));
     }
 
     // Categorize: are there any requests (with id), or only notifications/responses?
@@ -1255,6 +1342,11 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
         auto mcp_req = parse_jsonrpc_message(items[0]);
         json result = handle_initialize(mcp_req, session_id);
 
+        std::string negotiated_version = MCP_VERSION;
+        if (result.contains("result") && result["result"].contains("protocolVersion")) {
+            negotiated_version = result["result"]["protocolVersion"].get<std::string>();
+        }
+        res.set_header("MCP-Protocol-Version", negotiated_version);
         res.set_header("Mcp-Session-Id", session_id);
         res.set_header("Content-Type", "application/json");
         res.set_content(result.dump(), "application/json");
@@ -1264,6 +1356,53 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
     // Non-initialize requests: check Accept header to decide response mode
     std::string accept = req.get_header_value("Accept");
     bool client_accepts_sse = accept.find("text/event-stream") != std::string::npos;
+
+    // A tools/call of a client that supports elicitation is answered with an
+    // SSE stream, so the tool can send elicitation/create on it before the
+    // response (2025-06-18 spec). The tool runs in the thread pool.
+    if (client_accepts_sse && items.size() == 1 && items[0].is_object() &&
+        items[0].value("method", "") == "tools/call" &&
+        items[0].contains("id") && !items[0]["id"].is_null() &&
+        protocol_version_at_least(protocol_version, MCP_VERSION_2025_06_18)) {
+        bool elicitation = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = session_info_.find(session_id);
+            elicitation = it != session_info_.end() &&
+                          it->second.client_capabilities.contains("elicitation");
+        }
+
+        if (elicitation) {
+            auto stream = std::make_shared<request_stream>();
+            stream->session_id = session_id;
+            auto mcp_req = parse_jsonrpc_message(items[0]);
+
+            thread_pool_.enqueue([this, stream, mcp_req, session_id]() {
+                tl_request_stream = stream.get();
+                json response_json = process_request(mcp_req, session_id);
+                tl_request_stream = nullptr;
+                stream->push(sse_event(response_json), true);
+            });
+
+            res.set_header("Cache-Control", "no-cache");
+            res.set_chunked_content_provider(
+                "text/event-stream",
+                [this, stream](size_t, httplib::DataSink& sink) {
+                    std::string event;
+                    switch (stream->pop(event, std::chrono::seconds(1))) {
+                    case request_stream::pop_result::finished:
+                        sink.done();
+                        return true;
+                    case request_stream::pop_result::timeout:
+                        return running_.load(std::memory_order_acquire);
+                    case request_stream::pop_result::event:
+                        break;
+                    }
+                    return sink.write(event.data(), event.size());
+                });
+            return;
+        }
+    }
 
     // Process all items, collect responses for requests
     json responses = json::array();
@@ -1312,8 +1451,6 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
 }
 
 void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res) {
-    res.set_header("MCP-Protocol-Version", MCP_VERSION);
-
     if (!authorize("mcp_get", req, res)) {
         return;
     }
@@ -1337,6 +1474,11 @@ void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res)
         }
         dispatcher = it->second;
     }
+
+    if (!check_protocol_version_header(req, res, session_id)) {
+        return;
+    }
+    res.set_header("MCP-Protocol-Version", session_protocol_version(session_id));
 
     if (!is_session_initialized(session_id)) {
         res.status = 400;
@@ -1390,8 +1532,6 @@ void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res)
 }
 
 void server::handle_mcp_delete(const httplib::Request& req, httplib::Response& res) {
-    res.set_header("MCP-Protocol-Version", MCP_VERSION);
-
     if (!authorize("delete", req, res)) {
         return;
     }
@@ -1409,6 +1549,11 @@ void server::handle_mcp_delete(const httplib::Request& req, httplib::Response& r
             return;
         }
     }
+
+    if (!check_protocol_version_header(req, res, session_id)) {
+        return;
+    }
+    res.set_header("MCP-Protocol-Version", session_protocol_version(session_id));
 
     close_session(session_id);
     res.status = 200;
@@ -1513,12 +1658,23 @@ json server::handle_initialize(const request& req, const std::string& session_id
     std::string requested_version = params["protocolVersion"].get<std::string>();
     LOG_INFO("Client requested protocol version: ", requested_version);
 
-    // Per 2025-03-26 spec: if client requests a version we don't support,
-    // respond with the latest version we DO support and let the client decide.
-    std::string negotiated_version = MCP_VERSION;
-    if (requested_version != MCP_VERSION) {
+    // If the client requests a version we support, use it. Otherwise respond
+    // with the latest version we support and let the client decide.
+    std::string negotiated_version = requested_version;
+    if (!is_supported_protocol_version(requested_version)) {
+        negotiated_version = MCP_VERSION;
         LOG_WARNING("Client requested version ", requested_version,
                     ", server supports ", MCP_VERSION, ". Responding with server version.");
+    }
+
+    json client_capabilities = json::object();
+    if (params.contains("capabilities") && params["capabilities"].is_object()) {
+        client_capabilities = params["capabilities"];
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        session_info_[session_id] = session_info{negotiated_version, client_capabilities};
     }
 
     // Extract client info
@@ -1794,7 +1950,10 @@ void server::close_session(const std::string& session_id) {
             }
 
             session_initialized_.erase(session_id);
+            session_info_.erase(session_id);
         }
+
+        fail_pending_requests(session_id, "Session closed");
 
         if (dispatcher_to_close) {
             dispatcher_to_close->close();
@@ -1807,6 +1966,236 @@ void server::close_session(const std::string& session_id) {
     } catch (...) {
         LOG_WARNING("Unknown exception while cleaning up session resources: ", session_id);
     }
+}
+
+std::string server::get_session_protocol_version(const std::string& session_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = session_info_.find(session_id);
+    return it != session_info_.end() ? it->second.protocol_version : std::string();
+}
+
+std::string server::session_protocol_version(const std::string& session_id) const {
+    std::string version = get_session_protocol_version(session_id);
+    return version.empty() ? std::string(MCP_VERSION_2025_03_26) : version;
+}
+
+bool server::check_protocol_version_header(const httplib::Request& req, httplib::Response& res,
+                                           const std::string& session_id) const {
+    const std::string header = req.get_header_value("MCP-Protocol-Version");
+    if (header.empty()) {
+        // The client may predate 2025-06-18; the negotiated version applies.
+        return true;
+    }
+
+    const std::string negotiated = session_protocol_version(session_id);
+    if (is_supported_protocol_version(header) && header == negotiated) {
+        return true;
+    }
+
+    LOG_WARNING("Rejecting MCP-Protocol-Version ", header, ", session negotiated ", negotiated);
+    res.status = 400;
+    res.set_content(json{{"error", "Unsupported MCP-Protocol-Version: " + header}}.dump(),
+                    "application/json");
+    return false;
+}
+
+bool server::route_client_response(const json& message, const std::string& session_id) {
+    if (!is_jsonrpc_response(message)) {
+        return false;
+    }
+
+    const std::string key = message["id"].is_string() ? message["id"].get<std::string>()
+                                                      : message["id"].dump();
+    std::shared_ptr<std::promise<json>> promise;
+    {
+        std::lock_guard<std::mutex> lock(pending_mutex_);
+        auto it = pending_requests_.find(key);
+        if (it == pending_requests_.end() || it->second.session_id != session_id) {
+            LOG_WARNING("Dropping response to unknown request ", key, " of session ", session_id);
+            return true;
+        }
+        promise = std::move(it->second.promise);
+        pending_requests_.erase(it);
+    }
+
+    promise->set_value(message);
+    return true;
+}
+
+void server::fail_pending_requests(const std::string& session_id, const std::string& reason) {
+    std::vector<std::shared_ptr<std::promise<json>>> failed;
+    {
+        std::lock_guard<std::mutex> lock(pending_mutex_);
+        for (auto it = pending_requests_.begin(); it != pending_requests_.end();) {
+            if (session_id.empty() || it->second.session_id == session_id) {
+                failed.push_back(std::move(it->second.promise));
+                it = pending_requests_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    for (auto& promise : failed) {
+        promise->set_exception(
+            std::make_exception_ptr(mcp_exception(error_code::internal_error, reason)));
+    }
+}
+
+server::elicitation_result server::elicit(const std::string& session_id,
+                                          const std::string& message,
+                                          const json& requested_schema,
+                                          std::chrono::milliseconds timeout) {
+    session_info info;
+    std::shared_ptr<event_dispatcher> dispatcher;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = session_info_.find(session_id);
+        auto initialized = session_initialized_.find(session_id);
+        if (it == session_info_.end() || initialized == session_initialized_.end() ||
+            !initialized->second) {
+            throw mcp_exception(error_code::invalid_request, "Session not initialized");
+        }
+        info = it->second;
+
+        auto disp_it = session_dispatchers_.find(session_id);
+        if (disp_it != session_dispatchers_.end()) {
+            dispatcher = disp_it->second;
+        }
+    }
+
+    // Both parties must only use the negotiated version and capabilities.
+    if (!protocol_version_at_least(info.protocol_version, MCP_VERSION_2025_06_18)) {
+        throw mcp_exception(error_code::invalid_request,
+                            "Elicitation requires protocol version " +
+                                std::string(MCP_VERSION_2025_06_18) +
+                                ", the session negotiated " + info.protocol_version);
+    }
+    if (!info.client_capabilities.contains("elicitation")) {
+        throw mcp_exception(error_code::invalid_request, "The client does not support elicitation");
+    }
+    if (!requested_schema.is_object() || requested_schema.value("type", "") != "object") {
+        throw mcp_exception(error_code::invalid_params,
+                            "The requested schema must be a JSON Schema of type object");
+    }
+
+    const std::string id = "elicitation-" + std::to_string(next_request_id_++);
+    const json request_json = {
+        {"jsonrpc", "2.0"},
+        {"id", id},
+        {"method", "elicitation/create"},
+        {"params", {
+            {"message", message},
+            {"requestedSchema", requested_schema}
+        }}
+    };
+
+    auto promise = std::make_shared<std::promise<json>>();
+    auto future = promise->get_future();
+    {
+        std::lock_guard<std::mutex> lock(pending_mutex_);
+        pending_requests_[id] = pending_request{session_id, promise};
+    }
+    auto forget = [this, &id] {
+        std::lock_guard<std::mutex> lock(pending_mutex_);
+        pending_requests_.erase(id);
+    };
+
+    // Prefer the stream of the POST being processed by this thread.
+    bool sent = false;
+    if (tl_request_stream && tl_request_stream->session_id == session_id) {
+        tl_request_stream->push(sse_event(request_json), false);
+        sent = true;
+    } else if (dispatcher && !dispatcher->is_closed()) {
+        sent = dispatcher->send_event(sse_event(request_json));
+    }
+    if (!sent) {
+        forget();
+        throw mcp_exception(error_code::internal_error,
+                            "Cannot send the elicitation request to the client");
+    }
+
+    if (future.wait_for(timeout) != std::future_status::ready) {
+        forget();
+        throw mcp_exception(error_code::internal_error, "Elicitation timed out");
+    }
+
+    // Rethrows the exception of fail_pending_requests().
+    const json response_json = future.get();
+    if (response_json.contains("error")) {
+        const json& error = response_json["error"];
+        throw mcp_exception(error_code::internal_error,
+                            "Elicitation failed: " +
+                                (error.is_object() ? error.value("message", "") : std::string()));
+    }
+
+    const json& result = response_json["result"];
+    elicitation_result answer;
+    if (result.is_object() && result.contains("action") && result["action"].is_string()) {
+        answer.action = result["action"].get<std::string>();
+    }
+    if (answer.action != "accept" && answer.action != "decline" && answer.action != "cancel") {
+        throw mcp_exception(error_code::internal_error, "Invalid elicitation response");
+    }
+    if (answer.action == "accept") {
+        answer.content = result.contains("content") && result["content"].is_object()
+                             ? result["content"]
+                             : json::object();
+    }
+    return answer;
+}
+
+json server::make_tool_result(json handler_result, const tool& t,
+                              const std::string& protocol_version) {
+    // A handler returns either the content items, or a complete result with
+    // content and/or structuredContent (and optionally isError and _meta).
+    json result;
+    if (handler_result.is_object() &&
+        (handler_result.contains("content") || handler_result.contains("structuredContent"))) {
+        result = std::move(handler_result);
+    } else {
+        result = json{{"content", std::move(handler_result)}};
+    }
+
+    if (!result.contains("content") || result["content"].is_null()) {
+        result["content"] = json::array();
+    } else if (!result["content"].is_array()) {
+        result["content"] = json::array({result["content"]});
+    }
+    if (!result.contains("isError") || !result["isError"].is_boolean()) {
+        result["isError"] = false;
+    }
+
+    const bool structured =
+        result.contains("structuredContent") && !result["structuredContent"].is_null();
+
+    // Clients which do not read structuredContent get it as text.
+    if (structured && result["content"].empty()) {
+        result["content"].push_back({
+            {"type", "text"},
+            {"text", result["structuredContent"].dump()}
+        });
+    }
+
+    if (!protocol_version_at_least(protocol_version, MCP_VERSION_2025_06_18)) {
+        // 2025-03-26 has neither structuredContent nor resource links.
+        result.erase("structuredContent");
+        for (auto& item : result["content"]) {
+            if (item.is_object() && item.value("type", "") == "resource_link") {
+                std::string text = "Resource " + item.value("name", "") + ": " +
+                                   item.value("uri", "");
+                if (item.contains("description")) {
+                    text += " (" + item.value("description", "") + ")";
+                }
+                item = json{{"type", "text"}, {"text", text}};
+            }
+        }
+    } else if (!t.output_schema.is_null() && !t.output_schema.empty() && !structured &&
+               !result["isError"].get<bool>()) {
+        LOG_WARNING("Tool ", t.name, " declares an output schema, but returned no structuredContent");
+    }
+
+    return result;
 }
 
 } // namespace mcp
