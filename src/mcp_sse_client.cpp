@@ -46,8 +46,10 @@ void sse_client::init_client(const std::string& scheme_host_port, bool validate_
 bool sse_client::initialize(const std::string& client_name, const std::string& client_version) {
     LOG_INFO("Initializing MCP client...");
 
+    // The clients implement 2025-03-26. They neither send the
+    // MCP-Protocol-Version header nor support elicitation of 2025-06-18.
     request req = request::create("initialize", {
-        {"protocolVersion", MCP_VERSION},
+        {"protocolVersion", MCP_VERSION_2025_03_26},
         {"capabilities", capabilities_},
         {"clientInfo", {
             {"name", client_name},
