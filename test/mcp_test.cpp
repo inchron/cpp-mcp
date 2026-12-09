@@ -1547,6 +1547,66 @@ TEST(PeerJsonLimits, StreamableHttpRejectsDeepAndOversizedBodiesBeforeSessionLoo
     EXPECT_NE(alive->body.find("Missing Mcp-Session-Id"), std::string::npos);
 }
 
+// A client of the Streamable HTTP transport that only POSTs (no GET stream)
+// must keep its session as long as it sends requests. Before, only initialize
+// and the GET stream counted as activity, so such a session expired
+// session_timeout seconds after initialize, however busy it was.
+TEST(SessionTimeout, StreamableHttpPostKeepsSessionAlive) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+
+    server::configuration conf;
+    conf.host = "127.0.0.1";
+    conf.port = port;
+    conf.threadpool_size = 2;
+    conf.session_timeout = 1;
+    server srv(conf);
+    ASSERT_TRUE(srv.start(false)) << "port " << port;
+    struct stopper {
+        server& s;
+        ~stopper() { s.stop(); }
+    } stop{srv};
+
+    httplib::Client client("127.0.0.1", port);
+    client.set_connection_timeout(2, 0);
+    client.set_read_timeout(5, 0);
+
+    const auto open_session = [&client]() {
+        const auto res = client.Post("/mcp",
+            std::string(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}})"),
+            "application/json");
+        if (!res || res->status != 200) {
+            return std::string();
+        }
+        const std::string id = res->get_header_value("Mcp-Session-Id");
+        httplib::Headers headers{{"Mcp-Session-Id", id}};
+        client.Post("/mcp", headers,
+            std::string(R"({"jsonrpc":"2.0","method":"notifications/initialized"})"),
+            "application/json");
+        return id;
+    };
+    const auto ping = [&client](const std::string& id) {
+        httplib::Headers headers{{"Mcp-Session-Id", id}};
+        const auto res = client.Post("/mcp", headers,
+            std::string(R"({"jsonrpc":"2.0","id":2,"method":"ping"})"), "application/json");
+        return res ? res->status : -1;
+    };
+
+    const std::string busy = open_session();
+    const std::string idle = open_session();
+    ASSERT_FALSE(busy.empty());
+    ASSERT_FALSE(idle.empty());
+
+    // The maintenance thread checks every 10 s; outlast one check.
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(11500);
+    while (std::chrono::steady_clock::now() < until) {
+        ASSERT_EQ(ping(busy), 200) << "busy session expired";
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    EXPECT_EQ(ping(busy), 200);
+    EXPECT_EQ(ping(idle), 404) << "idle session was not closed";
+}
+
 TEST(PeerJsonLimits, LegacyHttpMessageEndpointRejectsDeepJsonAndKeepsServing) {
     const int port = ephemeral_loopback_port();
     ASSERT_GT(port, 0);
