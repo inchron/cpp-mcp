@@ -1234,6 +1234,7 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
     }
 
     // Validate session for non-initialize requests
+    std::shared_ptr<event_dispatcher> posted_dispatcher;
     if (!is_initialize) {
         if (session_id.empty()) {
             res.status = 400;
@@ -1242,18 +1243,36 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
         }
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (session_dispatchers_.find(session_id) == session_dispatchers_.end()) {
+            auto it = session_dispatchers_.find(session_id);
+            if (it == session_dispatchers_.end()) {
                 // Session expired or invalid — client must re-initialize
                 res.status = 404;
                 res.set_content("{\"error\":\"Session not found\"}", "application/json");
                 return;
             }
+            posted_dispatcher = it->second;
         }
 
         if (!check_protocol_version_header(req, res, session_id)) {
             return;
         }
     }
+
+    // A POST is activity of its session: without this, a client that does not
+    // keep the GET stream open loses its session session_timeout seconds after
+    // initialize, however busy it is. Refreshed again when the requests are
+    // done, so a slow request does not leave the session at the edge of expiry.
+    struct activity_guard {
+        std::shared_ptr<event_dispatcher> dispatcher;
+        explicit activity_guard(std::shared_ptr<event_dispatcher> d) : dispatcher(std::move(d)) {
+            if (dispatcher) dispatcher->update_activity();
+        }
+        ~activity_guard() {
+            if (dispatcher) dispatcher->update_activity();
+        }
+        activity_guard(const activity_guard&) = delete;
+        activity_guard& operator=(const activity_guard&) = delete;
+    } activity{posted_dispatcher};
 
     const std::string protocol_version =
         is_initialize ? std::string() : session_protocol_version(session_id);
@@ -1384,10 +1403,13 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
                 stream->push(sse_event(response_json), true);
             });
 
+            // The tool outlives this handler, e.g. while the user answers an
+            // elicitation: the open stream keeps the session active.
             res.set_header("Cache-Control", "no-cache");
             res.set_chunked_content_provider(
                 "text/event-stream",
-                [this, stream](size_t, httplib::DataSink& sink) {
+                [this, stream, dispatcher = posted_dispatcher](size_t, httplib::DataSink& sink) {
+                    dispatcher->update_activity();
                     std::string event;
                     switch (stream->pop(event, std::chrono::seconds(1))) {
                     case request_stream::pop_result::finished:
