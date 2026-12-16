@@ -252,6 +252,18 @@ public:
          */
         std::optional<std::vector<std::string>> allowed_hosts{};
 
+        /**
+         * Fail to start if another socket listens on the port. cpp-httplib
+         * sets SO_REUSEPORT (Windows: SO_REUSEADDR) on the listening socket,
+         * so a second server, also of another process, can bind the same
+         * port and receives a share of the connections and their bearer
+         * tokens. If true, the listening socket gets SO_EXCLUSIVEADDRUSE on
+         * Windows and only SO_REUSEADDR elsewhere, which still allows a
+         * restart while old connections are in TIME_WAIT. False keeps the
+         * socket options of cpp-httplib.
+         */
+        bool exclusive_port{ true };
+
         #ifdef MCP_SSL        
         /**
          * @brief SSL configuration settings.

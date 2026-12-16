@@ -133,6 +133,23 @@ void configure_peer_input_limits(httplib::Server& http) {
     });
 }
 
+// Socket options of the listening socket for configuration::exclusive_port.
+// Unlike httplib's default_socket_options(), without SO_REUSEPORT: binding a
+// port on which another socket listens fails.
+void exclusive_socket_options(socket_t sock) {
+#ifdef _WIN32
+    // SO_REUSEADDR would allow another process to bind the port as well.
+    BOOL yes = TRUE;
+    ::setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                 reinterpret_cast<const char*>(&yes), sizeof(yes));
+#else
+    // Allows a restart while connections of the old server are in TIME_WAIT,
+    // but no second listener.
+    int yes = 1;
+    ::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+#endif
+}
+
 // The number of expired session ids remembered for a clearer error. A few
 // bytes each; enough for clients that pause much longer than the timeout.
 constexpr std::size_t kMaxExpiredSessions = 256;
@@ -225,6 +242,9 @@ server::server(const server::configuration& conf)
     #endif
 
     configure_peer_input_limits(*http_server_);
+    if (conf.exclusive_port) {
+        http_server_->set_socket_options(exclusive_socket_options);
+    }
 }
 
 server::~server() {
