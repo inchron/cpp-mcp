@@ -1689,6 +1689,54 @@ TEST(SessionTimeout, StreamableHttpPostKeepsSessionAlive) {
     }
     EXPECT_EQ(ping(busy), 200);
     EXPECT_EQ(ping(idle), 404) << "idle session was not closed";
+
+    // An expired session is still answered with 404, so that clients start a
+    // new session, but the text says why: on POST, GET and DELETE.
+    const std::string expired_text = "Session expired after 1 s of inactivity";
+    httplib::Headers idle_headers{{"Mcp-Session-Id", idle}};
+    const auto post = client.Post("/mcp", idle_headers,
+        std::string(R"({"jsonrpc":"2.0","id":3,"method":"ping"})"), "application/json");
+    ASSERT_TRUE(post);
+    EXPECT_EQ(post->status, 404);
+    EXPECT_NE(post->body.find(expired_text), std::string::npos) << post->body;
+    EXPECT_NE(post->body.find("initialize"), std::string::npos) << post->body;
+
+    const auto get = client.Get("/mcp", idle_headers);
+    ASSERT_TRUE(get);
+    EXPECT_EQ(get->status, 404);
+    EXPECT_NE(get->body.find(expired_text), std::string::npos) << get->body;
+
+    const auto del = client.Delete("/mcp", idle_headers);
+    ASSERT_TRUE(del);
+    EXPECT_EQ(del->status, 404);
+    EXPECT_NE(del->body.find(expired_text), std::string::npos) << del->body;
+}
+
+// A session id that was never open keeps the old answer.
+TEST(SessionTimeout, UnknownSessionIsNotFound) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+
+    server::configuration conf;
+    conf.host = "127.0.0.1";
+    conf.port = port;
+    conf.threadpool_size = 1;
+    server srv(conf);
+    ASSERT_TRUE(srv.start(false)) << "port " << port;
+    struct stopper {
+        server& s;
+        ~stopper() { s.stop(); }
+    } stop{srv};
+
+    httplib::Client client("127.0.0.1", port);
+    client.set_connection_timeout(2, 0);
+    client.set_read_timeout(5, 0);
+    httplib::Headers headers{{"Mcp-Session-Id", "never-opened"}};
+    const auto res = client.Post("/mcp", headers,
+        std::string(R"({"jsonrpc":"2.0","id":1,"method":"ping"})"), "application/json");
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->status, 404);
+    EXPECT_EQ(res->body, R"({"error":"Session not found"})");
 }
 
 TEST(PeerJsonLimits, LegacyHttpMessageEndpointRejectsDeepJsonAndKeepsServing) {

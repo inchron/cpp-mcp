@@ -29,6 +29,7 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <deque>
 #include <thread>
 #include <functional>
 #include <chrono>
@@ -579,6 +580,18 @@ private:
         json client_capabilities;
     };
     std::map<std::string, session_info> session_info_;
+
+    // Ids of the sessions closed by the inactivity timeout, oldest first, so
+    // that a request with such an id is told why it fails. Bounded in number.
+    // Protected by mutex_.
+    std::deque<std::string> expired_sessions_;
+
+    // Body of the 404 answer for a session id that is not open: why an
+    // expired session was closed, otherwise "Session not found". The caller
+    // holds mutex_ and passes its lock, as the answer must match the lookup
+    // of the session made under the same lock.
+    std::string unknown_session_body(const std::string& session_id,
+                                     const std::lock_guard<std::mutex>& mutex_lock) const;
 
     // Requests sent to a client (e.g. elicitation/create) which wait for the
     // client's response, keyed by the JSON-RPC id.

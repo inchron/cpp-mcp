@@ -7,6 +7,7 @@
  */
 
 #include "mcp_server.h"
+#include <algorithm>
 #include <limits>
 #include <sys/stat.h>
 #include <cctype>
@@ -148,6 +149,10 @@ void exclusive_socket_options(socket_t sock) {
     ::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 #endif
 }
+
+// The number of expired session ids remembered for a clearer error. A few
+// bytes each; enough for clients that pause much longer than the timeout.
+constexpr std::size_t kMaxExpiredSessions = 256;
 
 // Token from an "Authorization: Bearer <token>" header (RFC 6750 section 2.1).
 // The scheme name is case-insensitive. A missing header, another scheme, or a
@@ -1134,7 +1139,7 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
             }
             LOG_ERROR("Session not found: ", session_id);
             res.status = 404;
-            res.set_content("{\"error\":\"Session not found\"}", "application/json");
+            res.set_content(unknown_session_body(session_id, lock), "application/json");
             return;
         }
         dispatcher = disp_it->second;
@@ -1267,7 +1272,7 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
             if (it == session_dispatchers_.end()) {
                 // Session expired or invalid — client must re-initialize
                 res.status = 404;
-                res.set_content("{\"error\":\"Session not found\"}", "application/json");
+                res.set_content(unknown_session_body(session_id, lock), "application/json");
                 return;
             }
             posted_dispatcher = it->second;
@@ -1511,7 +1516,7 @@ void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res)
         auto it = session_dispatchers_.find(session_id);
         if (it == session_dispatchers_.end()) {
             res.status = 404;
-            res.set_content("{\"error\":\"Session not found\"}", "application/json");
+            res.set_content(unknown_session_body(session_id, lock), "application/json");
             return;
         }
         dispatcher = it->second;
@@ -1588,6 +1593,7 @@ void server::handle_mcp_delete(const httplib::Request& req, httplib::Response& r
         std::lock_guard<std::mutex> lock(mutex_);
         if (session_dispatchers_.find(session_id) == session_dispatchers_.end()) {
             res.status = 404;
+            res.set_content(unknown_session_body(session_id, lock), "application/json");
             return;
         }
     }
@@ -1916,6 +1922,11 @@ void server::check_inactive_sessions() {
             if (now - dispatcher->last_activity() > timeout) {
                 // Exceeded idle time limit
                 sessions_to_close.push_back(session_id);
+
+                expired_sessions_.push_back(session_id);
+                if (expired_sessions_.size() > kMaxExpiredSessions) {
+                    expired_sessions_.pop_front();
+                }
             }
         }
     }
@@ -1969,6 +1980,21 @@ void server::release_sse_thread(const std::string& session_id) {
     if (self_thread && self_thread->joinable()) {
         self_thread->detach();
     }
+}
+
+std::string server::unknown_session_body(const std::string& session_id,
+                                         const std::lock_guard<std::mutex>& /*mutex_lock*/) const {
+    const bool expired = std::find(expired_sessions_.begin(), expired_sessions_.end(),
+                                   session_id) != expired_sessions_.end();
+    if (!expired) {
+        return R"({"error":"Session not found"})";
+    }
+    // The status stays 404: the specification requires a client to start a
+    // new session on it. The text tells clients without that logic, and the
+    // user reading their log, what happened.
+    return json{{"error", "Session expired after " + std::to_string(session_timeout_) +
+                          " s of inactivity. Send initialize without Mcp-Session-Id to "
+                          "start a new session."}}.dump();
 }
 
 void server::close_session(const std::string& session_id) {
