@@ -1196,6 +1196,90 @@ TEST(ServerLifecycle, NonBlockingStartStop) {
     EXPECT_LT(elapsed, std::chrono::seconds(2));
 }
 
+namespace {
+
+server::configuration exclusive_port_conf(int port, bool exclusive) {
+    server::configuration conf;
+    conf.host = "127.0.0.1";
+    conf.port = port;
+    conf.threadpool_size = 1;
+    conf.exclusive_port = exclusive;
+    return conf;
+}
+
+} // namespace
+
+// With httplib's SO_REUSEPORT (Windows: SO_REUSEADDR), a second server binds
+// the port of the first one and both receive connections.
+TEST(ExclusivePort, SecondServerOnTheSamePortFailsToStart) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+
+    server first(exclusive_port_conf(port, true));
+    ASSERT_TRUE(first.start(false)) << "port " << port;
+
+    server second(exclusive_port_conf(port, true));
+    EXPECT_FALSE(second.start(false));
+    EXPECT_TRUE(first.is_running());
+    first.stop();
+}
+
+// A server of an older version, i.e. with httplib's socket options, does not
+// share its port with an exclusive one either.
+TEST(ExclusivePort, ExclusiveServerFailsOnThePortOfANonExclusiveOne) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+
+    server first(exclusive_port_conf(port, false));
+    ASSERT_TRUE(first.start(false)) << "port " << port;
+
+    server second(exclusive_port_conf(port, true));
+    EXPECT_FALSE(second.start(false));
+    first.stop();
+}
+
+#if defined(SO_REUSEPORT) || defined(_WIN32)
+// exclusive_port = false keeps httplib's socket options.
+TEST(ExclusivePort, NonExclusiveServersShareThePort) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+
+    server first(exclusive_port_conf(port, false));
+    ASSERT_TRUE(first.start(false)) << "port " << port;
+
+    server second(exclusive_port_conf(port, false));
+    EXPECT_TRUE(second.start(false));
+    second.stop();
+    first.stop();
+}
+#endif
+
+// The server closes the open connections on stop(), which leaves them in
+// TIME_WAIT. SO_REUSEADDR allows a restart on the same port nevertheless.
+TEST(ExclusivePort, RestartOnTheSamePortAfterConnections) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+
+    server first(exclusive_port_conf(port, true));
+    ASSERT_TRUE(first.start(false)) << "port " << port;
+    {
+        httplib::Client client("127.0.0.1", port);
+        client.set_keep_alive(true);
+        client.set_connection_timeout(2, 0);
+        client.set_read_timeout(5, 0);
+        const auto res = client.Post("/mcp",
+            std::string(R"({"jsonrpc":"2.0","id":1,"method":"ping"})"), "application/json");
+        ASSERT_TRUE(res);
+        // Stop while the keep-alive connection is open, so the server side
+        // closes it first.
+        first.stop();
+    }
+
+    server second(exclusive_port_conf(port, true));
+    EXPECT_TRUE(second.start(false)) << "port " << port;
+    second.stop();
+}
+
 // Regression for https://github.com/hkr04/cpp-mcp/issues/56 and
 // https://github.com/hkr04/cpp-mcp/issues/15: an open legacy SSE session must
 // be closed on stop(), cleanup handlers must run, and stop() must return
